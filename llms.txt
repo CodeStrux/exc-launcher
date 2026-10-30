@@ -1,0 +1,16 @@
+# exc (exc-launcher)
+
+> exc is a fast, keyboard-driven terminal menu launcher configured from one TOML file. Each entry is a named shell command with optional `{{placeholder}}` params prompted at run time. It works as an everyday command menu or as a per-project task menu (docker builds, git housekeeping, deploys). Install with `cargo install exc-launcher` (binary: `exc`).
+
+Key facts for agents: the default config is `~/.config/exc/config.toml`; project-local configs (conventionally `exc.toml` at the repo root) must be passed with `--config` because there is no auto-discovery. `exc init` always writes to the default path. Validate with `exc --config <file> validate --strict --format json`.
+
+## Docs
+
+- [llms-full.txt](https://raw.githubusercontent.com/CodeStrux/exc-launcher/main/llms-full.txt): Complete LLM reference covering the config schema, run semantics, CLI, exit codes, validation codes, agent guidance, and a full example project config
+- [README](https://github.com/CodeStrux/exc-launcher/blob/main/README.md): Human-oriented overview, install, keybindings, themes
+- [EXAMPLES.md](https://github.com/CodeStrux/exc-launcher/blob/main/EXAMPLES.md): Cookbook of ready-to-paste command entries (system, Docker, dev, networking, Kubernetes/cloud, databases, security)
+
+## Optional
+
+- [config.toml](https://github.com/CodeStrux/exc-launcher/blob/main/config.toml): Larger example config with params, secret params, and multi-statement commands
+- [config/starter.toml](https://github.com/CodeStrux/exc-launcher/blob/main/config/starter.toml): The starter config written by `exc init`

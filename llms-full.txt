@@ -1,0 +1,511 @@
+# exc (exc-launcher) - complete reference for LLMs and coding agents
+
+> exc is a fast, keyboard-driven terminal menu launcher configured entirely
+> from one TOML file. Each entry is a named shell command, optionally with
+> `{{placeholder}}` parameters that exc prompts for at run time. It is used as
+> an everyday "everything menu" and as a per-project task menu (docker builds,
+> git housekeeping, deploys, test/lint runs, etc.).
+
+This file is written for AI assistants (Claude, Cursor, Copilot, ChatGPT, ...)
+that need to install exc, generate or edit exc config files for a user's
+project, validate them, and run commands non-interactively. Everything here
+reflects exc 0.8.x. When in doubt, `exc --help` and `exc <subcommand> --help`
+are authoritative.
+
+- Repository: https://github.com/CodeStrux/exc-launcher
+- crates.io package: `exc-launcher` (installs a binary named `exc`)
+- License: MIT
+- Human docs: README.md, EXAMPLES.md (command cookbook)
+
+---------------------------------------------------------------------------
+
+## 1. Install
+
+```sh
+cargo install exc-launcher      # installs the `exc` binary
+```
+
+Prebuilt binaries (Linux/macOS, x86_64 and arm64) are on the GitHub releases
+page: https://github.com/CodeStrux/exc-launcher/releases
+
+Check it is available with `exc --version`.
+
+---------------------------------------------------------------------------
+
+## 2. Config file location
+
+- Default path: `$XDG_CONFIG_HOME/exc/config.toml`, falling back to
+  `~/.config/exc/config.toml`.
+- Any other file is used with the global flag `--config <path>`.
+- exc does NOT auto-discover a config in the current directory. A
+  project-local config must always be passed with `--config`.
+
+### Recommended convention for project-local configs
+
+Put the file at the repository root as `exc.toml` and run it with:
+
+```sh
+exc --config exc.toml            # interactive picker for this project
+exc --config exc.toml list       # list this project's commands
+exc --config exc.toml <name>     # run one directly
+```
+
+Suggest a shell alias to the user if they will use it often:
+
+```sh
+alias x='exc --config ./exc.toml'
+```
+
+### Important: `exc init` ignores `--config`
+
+`exc init` always writes a small generic starter config to the DEFAULT path
+(`~/.config/exc/config.toml`), never to the `--config` path, and refuses to
+overwrite an existing file unless `--force` is given. To create a
+project-local config, write the TOML file directly instead of running
+`exc init`. Never run `exc init --force` without the user's explicit
+permission: it overwrites their personal global config.
+
+---------------------------------------------------------------------------
+
+## 3. Config schema (complete)
+
+A config has three top-level parts, all optional: `[meta]`, `[theme]`, and an
+array of `[[profiles]]`, each holding an array of `[[profiles.commands]]`,
+each optionally holding `[[profiles.commands.params]]`.
+
+```toml
+[meta]
+title = "my-project"            # optional; header in the sysinfo box (default: user@host)
+theme = "default"               # optional; built-in palette: default | dark | mono
+# theme_file = "path/to/palette.toml"   # optional; external palette (see section 7)
+
+# Optional inline palette; overrides theme_file. Omitted fields fall back
+# to the [meta] theme palette.
+# [theme]
+# accent = "#ff8800"
+# border = "darkgrey"
+
+[[profiles]]
+name = "build"                  # REQUIRED; identifier used by --profile
+label = "Build"                 # optional; display name (defaults to name)
+description = "Build tasks"     # optional; shown by `exc list`
+
+  [[profiles.commands]]
+  name = "docker-build"         # REQUIRED; must be unique across ALL profiles
+  description = "Build the app image"   # optional but strongly recommended
+  command = "docker build -t {{tag}} ."  # REQUIRED; non-empty shell command
+
+    [[profiles.commands.params]]
+    name = "tag"                # REQUIRED; matches {{tag}} in `command`
+    prompt = "Image tag"        # REQUIRED; question shown to the user
+    default = "myapp:dev"       # optional; used when the user just presses Enter
+    secret = false              # optional; true = masked input (tokens, passwords)
+```
+
+### Field reference
+
+| Table | Field | Type | Required | Notes |
+|---|---|---|---|---|
+| `[meta]` | `title` | string | no | Header text for the sysinfo panel |
+| `[meta]` | `theme` | string | no | `default`, `dark` or `mono`; anything else warns and falls back to `default` |
+| `[meta]` | `theme_file` | string | no | Path to a palette TOML; relative to the config file's directory; `~/` expands |
+| `[theme]` | `accent`, `border`, `text`, `muted`, `selected_bg`, `selected_fg` | string | no | `#rrggbb` or a named color |
+| `[[profiles]]` | `name` | string | yes | Used by `--profile` and `exc list --profile` |
+| `[[profiles]]` | `label` | string | no | Display name in the picker tabs |
+| `[[profiles]]` | `description` | string | no | Printed under the profile heading by `exc list` |
+| `[[profiles.commands]]` | `name` | string | yes | Globally unique; used by `exc <name>` / `exc run <name>` |
+| `[[profiles.commands]]` | `description` | string | no | Shown in the picker and completions |
+| `[[profiles.commands]]` | `command` | string | yes | Shell command template, run with `sh -c` |
+| `[[profiles.commands.params]]` | `name` | string | yes | Placeholder name, use `[A-Za-z0-9_]` only |
+| `[[profiles.commands.params]]` | `prompt` | string | yes | Prompt text |
+| `[[profiles.commands.params]]` | `default` | string | no | Value used on empty input; shown as `Prompt [default]:` |
+| `[[profiles.commands.params]]` | `secret` | bool | no | Masked input, default `false` |
+
+Unknown keys are ignored by the parser, so typos in optional field names fail
+silently. Stick exactly to the names above.
+
+---------------------------------------------------------------------------
+
+## 4. How commands run (semantics that matter when writing them)
+
+1. When a command is chosen, exc prompts for each declared param in the order
+   the params are declared. An empty answer uses `default` (or the empty
+   string if there is no default).
+2. Every `{{name}}` in `command` is replaced with the raw value, as plain text.
+   Values are NOT shell-quoted. Add quotes in the template where a value
+   could contain spaces or shell metacharacters: `git commit -m "{{message}}"`.
+3. The expanded string runs as `sh -c "<expanded>"` (POSIX `sh`, not bash or
+   zsh: avoid bash-only syntax like `[[ ]]`, arrays, `source`; use `.`).
+4. On Unix, exc replaces its own process with `sh` (exec). stdio is inherited,
+   so interactive programs (ssh, `docker exec -it`, sudo prompts, fzf) work,
+   and the command's exit code becomes exc's exit code.
+5. Before running, exc clears the screen and prints
+   `Running [<id>] <name>` and `$ <expanded command>`.
+6. The working directory is wherever `exc` was invoked, not the config file's
+   directory. For project configs, either tell the user to run exc from the
+   repo root or `cd` explicitly inside the command.
+7. Statements joined with `;` all run regardless of earlier failures. Use
+   `&&` when later steps must only run if earlier ones succeeded (builds,
+   deploys), and `;` for best-effort cleanup chains.
+8. `source venv/bin/activate` (or exporting env vars) only affects the
+   short-lived `sh -c` child, never the user's interactive shell.
+
+### Placeholder rules
+
+- Syntax is exactly `{{name}}` with no spaces inside the braces.
+- Param names should be `[A-Za-z0-9_]` (snake_case). A hyphenated name like
+  `my-tag` still gets substituted at run time, but the validator cannot see
+  it and reports a false `unused-param` warning.
+- Every `{{name}}` must have a matching param, or `exc validate` reports an
+  `unresolved-placeholder` error. Every param should be used, or it reports
+  an `unused-param` warning.
+- A placeholder with no matching param is left untouched in the command.
+- Go-template syntax used by Docker/kubectl (`{{.Names}}`, `{{json .}}`)
+  contains characters other than `\w`, so exc neither substitutes nor flags
+  it, and it passes through to the tool. However, a bare word like `{{ID}}`
+  WOULD be treated as an exc placeholder; avoid that form, or pipe plain
+  table output through `awk`/`sort` instead.
+
+### TOML quoting tips for `command`
+
+- Prefer single-quoted shell strings inside a double-quoted TOML string:
+  `command = "grep -rn 'TODO' ."`
+- Inside a TOML basic string ("..."), escape `"` as `\"` and `\` as `\\`.
+- For commands with lots of quotes/backslashes, use a TOML literal string
+  (`'...'`, no escapes processed) or a multi-line literal string
+  (`'''...'''`):
+  `command = '''file=$(fzf); [ -n "$file" ] && cat "$file"'''`
+
+### Global numeric ids
+
+Commands are numbered 1..N continuously across all profiles, in file order
+(profile 1's commands first, then profile 2's, and so on). `exc list` shows
+these ids and `exc run <id>` accepts them. Reordering or inserting commands
+changes the ids, so scripts should use names, not ids.
+
+---------------------------------------------------------------------------
+
+## 5. CLI reference
+
+```
+exc [GLOBAL FLAGS] [SUBCOMMAND]
+
+exc                          Interactive picker (needs a TTY)
+exc <name|id>                Shorthand for `exc run <name|id>`
+exc run <name|id>            Run a command: exact name, else a unique substring, else a numeric id
+exc list [--profile P] [--plain]
+                             List commands; --plain prints one name per line (best for scripts/agents)
+exc validate [--strict] [--format text|json]
+                             Lint the config; --strict makes warnings fail
+exc init [--force]           Write the starter config to the DEFAULT path (ignores --config)
+exc sysinfo                  Print OS/hardware info panel
+exc man                      Print a roff man page to stdout
+exc completions zsh          Print a zsh completion script
+
+Global flags (accepted before or after the subcommand):
+  --config <PATH>     Config file to use
+  --profile <NAME>    Start the picker on this profile
+  --theme <NAME>      Override the palette: default | dark | mono
+  --no-color          Disable color (also honored: NO_COLOR env var)
+  --no-sysinfo        Hide the system-info panel in the picker
+```
+
+`exc run` name resolution: an exact name match wins; otherwise, if the
+argument is a substring of exactly one command name, that one runs; if it is
+a substring of several, exc prints the candidates as `profile/name` and exits
+1. A pure number is always treated as a global id.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success (validate: no errors, and no warnings under `--strict`) |
+| 1 | Validation failed, unknown/ambiguous command or id, unknown profile, `init` target already exists |
+| 2 | Config file not found, unreadable, or not valid TOML/schema |
+| other | When a command runs, exc exits with that command's own exit code |
+
+### `exc validate --format json` output
+
+A JSON array (empty `[]` when clean), errors sorted before warnings:
+
+```json
+[
+  {
+    "severity": "error",
+    "code": "unresolved-placeholder",
+    "profile": "build",
+    "command": "docker-build",
+    "message": "profile \"build\", command \"docker-build\": template references {{tag}} but no param named \"tag\" is declared"
+  }
+]
+```
+
+`profile` and `command` are `null` when the issue isn't tied to one.
+
+| Code | Severity | Meaning / fix |
+|---|---|---|
+| `duplicate-name` | error | Two commands share a name (across any profiles); rename one |
+| `empty-command` | error | `command` is empty or whitespace |
+| `unresolved-placeholder` | error | `{{x}}` used with no param named `x`; add the param or remove the placeholder |
+| `invalid-theme-color` | error | A theme color is not `#rrggbb` or a named color |
+| `unused-param` | warning | A param is declared but `{{name}}` isn't in the command |
+| `empty-profile` | warning | No profiles at all, or a profile with zero commands |
+| `unknown-theme` | warning | `[meta] theme` not in default/dark/mono |
+| `theme-file-ignored` | warning | Both `[theme]` and `theme_file` set; inline table wins |
+| `theme-file-not-found` | warning | `theme_file` path doesn't exist |
+| `theme-file-parse-error` | warning | `theme_file` isn't a valid palette TOML |
+
+A TOML syntax error is reported on stderr (with line/column) and exits 2.
+It does not produce JSON.
+
+---------------------------------------------------------------------------
+
+## 6. Guidance for agents
+
+### When asked to create a task menu for a project
+
+1. Inspect the repo to find its real tasks: `Makefile`, `package.json`
+   scripts, `Cargo.toml`, `pyproject.toml`, `docker-compose.yml`/`compose.yaml`,
+   `Dockerfile`, CI workflows (`.github/workflows/*`), `justfile`, deploy
+   scripts, and the README's "development" section. Use the project's own
+   commands (e.g. `npm run build`, `make test`) instead of inventing new ones.
+2. Write `exc.toml` at the repo root (unless the user wants another path).
+   Group commands into a few profiles by purpose, for example `dev`, `test`,
+   `docker`, `git`, `deploy`, `db`.
+3. Give every command a clear, unique, kebab-case `name` (prefixing helps
+   uniqueness, e.g. `docker-build`, `db-migrate`) and a one-line
+   `description`.
+4. Use params for values that change between runs (tags, branches,
+   environments, hosts) with sensible defaults. Use `secret = true` for
+   tokens and passwords, and never hard-code secrets into the file.
+5. Mark destructive commands clearly in the description (e.g.
+   "(destructive)") and prefer explicit confirmations or `--dry-run` style
+   variants where the underlying tool supports them.
+6. Validate: `exc --config exc.toml validate --strict --format json` and fix
+   until the output is `[]` and the exit code is 0.
+7. Tell the user how to launch it (`exc --config exc.toml`) and, optionally,
+   suggest the alias from section 2.
+
+### When asked to add commands to the user's personal config
+
+Edit `~/.config/exc/config.toml` (or `$XDG_CONFIG_HOME/exc/config.toml`).
+Read it first, keep existing entries and formatting, check the new names
+don't collide with existing ones, then run `exc validate --strict`.
+
+### Running exc from an agent (no TTY)
+
+- Prefer read-only, scriptable forms: `exc list --plain`,
+  `exc list --profile <p> --plain`, `exc validate --format json`.
+- Don't launch the bare interactive picker (`exc` with no subcommand) from a
+  non-interactive session. Without a TTY, and with no config present, it
+  prints a hint and exits 2 instead of prompting.
+- `exc run <name>` reads non-secret param values one line each from stdin, in
+  declaration order: `printf 'myapp:1.2\n' | exc --config exc.toml run docker-build`.
+  Prompts and a screen-clear escape sequence are written to stdout before the
+  command's own output.
+- Params with `secret = true` read from the terminal device, not stdin, so
+  they can't be supplied by piping. Don't run them from an agent; ask the
+  user to run them.
+- Running a command executes real shell code (builds, deploys, deletions).
+  Treat `exc run` exactly like running the underlying command yourself and
+  get the user's confirmation for anything destructive or outward-facing.
+
+---------------------------------------------------------------------------
+
+## 7. Themes
+
+- Built-in palettes: `default`, `dark`, `mono`.
+- Named colors: `black`, `darkgrey`/`darkgray`, `red`, `darkred`, `green`,
+  `darkgreen`, `yellow`, `darkyellow`, `blue`, `darkblue`, `magenta`,
+  `darkmagenta`, `cyan`, `darkcyan`, `white`, `grey`/`gray`; or `#rrggbb`.
+- `theme_file` points at a TOML file whose root has the same six fields as
+  `[theme]` (no wrapper table).
+- The repository's `themes/` folder ships `solarized-dark`, `solarized-light`,
+  `dracula`, `nord`, `gruvbox-dark`, `one-dark`, `monokai`, `tomorrow-night`,
+  `homebrew`, `ayu-dark`. These exist only in a clone of the repo (they are
+  not installed by `cargo install`), so a `theme_file` must point at a real
+  file on the user's machine.
+- Precedence (highest first): `--theme` flag, inline `[theme]`,
+  `[meta] theme_file`, `[meta] theme`, built-in `default`. `--no-color` /
+  `NO_COLOR` force `mono`.
+
+---------------------------------------------------------------------------
+
+## 8. Complete example: project-local `exc.toml`
+
+A typical config for a containerized web service. It passes
+`exc validate --strict` with no issues.
+
+```toml
+[meta]
+title = "acme-api"
+theme = "dark"
+
+[[profiles]]
+name = "dev"
+label = "Dev"
+description = "Local development loop"
+
+  [[profiles.commands]]
+  name = "dev-install"
+  description = "Install dependencies"
+  command = "npm ci"
+
+  [[profiles.commands]]
+  name = "dev-server"
+  description = "Run the dev server on a given port"
+  command = "PORT={{port}} npm run dev"
+
+    [[profiles.commands.params]]
+    name = "port"
+    prompt = "Port"
+    default = "3000"
+
+  [[profiles.commands]]
+  name = "dev-test"
+  description = "Run the test suite"
+  command = "npm test"
+
+  [[profiles.commands]]
+  name = "dev-lint"
+  description = "Lint and type-check"
+  command = "npm run lint && npm run typecheck"
+
+[[profiles]]
+name = "docker"
+label = "Docker"
+description = "Image and compose stack"
+
+  [[profiles.commands]]
+  name = "docker-build"
+  description = "Build the image with a tag"
+  command = "docker build -t acme-api:{{tag}} ."
+
+    [[profiles.commands.params]]
+    name = "tag"
+    prompt = "Image tag"
+    default = "dev"
+
+  [[profiles.commands]]
+  name = "docker-up"
+  description = "Start the compose stack, rebuilding images"
+  command = "docker compose up -d --build"
+
+  [[profiles.commands]]
+  name = "docker-logs"
+  description = "Follow logs for one service"
+  command = "docker compose logs -f {{service}}"
+
+    [[profiles.commands.params]]
+    name = "service"
+    prompt = "Service"
+    default = "api"
+
+  [[profiles.commands]]
+  name = "docker-down"
+  description = "Stop the stack and remove its volumes (destructive)"
+  command = "docker compose down -v"
+
+  [[profiles.commands]]
+  name = "docker-push"
+  description = "Log in to the registry and push a tag"
+  command = "printf '%s' '{{token}}' | docker login ghcr.io -u {{user}} --password-stdin && docker tag acme-api:{{tag}} ghcr.io/{{user}}/acme-api:{{tag}} && docker push ghcr.io/{{user}}/acme-api:{{tag}}"
+
+    [[profiles.commands.params]]
+    name = "user"
+    prompt = "Registry user"
+    default = ""
+
+    [[profiles.commands.params]]
+    name = "token"
+    prompt = "Registry token"
+    secret = true
+
+    [[profiles.commands.params]]
+    name = "tag"
+    prompt = "Tag to push"
+    default = "dev"
+
+[[profiles]]
+name = "git"
+label = "Git"
+description = "Repository housekeeping"
+
+  [[profiles.commands]]
+  name = "git-sync"
+  description = "Fetch, prune, and fast-forward the current branch"
+  command = "git fetch --prune && git pull --ff-only"
+
+  [[profiles.commands]]
+  name = "git-new-branch"
+  description = "Create and switch to a new branch from an up-to-date main"
+  command = "git switch main && git pull --ff-only && git switch -c {{branch}}"
+
+    [[profiles.commands.params]]
+    name = "branch"
+    prompt = "New branch name"
+    default = ""
+
+  [[profiles.commands]]
+  name = "git-commit-all"
+  description = "Stage everything and commit with a message"
+  command = "git add -A && git commit -m \"{{message}}\""
+
+    [[profiles.commands.params]]
+    name = "message"
+    prompt = "Commit message"
+    default = ""
+
+  [[profiles.commands]]
+  name = "git-clean-merged"
+  description = "Delete local branches already merged into main"
+  command = "git branch --merged main | grep -v '^\\*\\|main$' | xargs -r git branch -d"
+
+[[profiles]]
+name = "deploy"
+label = "Deploy"
+description = "Release and deployment"
+
+  [[profiles.commands]]
+  name = "deploy-env"
+  description = "Deploy a tag to an environment"
+  command = "./scripts/deploy.sh --env {{env}} --tag {{tag}}"
+
+    [[profiles.commands.params]]
+    name = "env"
+    prompt = "Environment (staging|production)"
+    default = "staging"
+
+    [[profiles.commands.params]]
+    name = "tag"
+    prompt = "Tag to deploy"
+    default = "dev"
+
+  [[profiles.commands]]
+  name = "release-tag"
+  description = "Create and push an annotated release tag"
+  command = "git tag -a v{{version}} -m \"Release v{{version}}\" && git push origin v{{version}}"
+
+    [[profiles.commands.params]]
+    name = "version"
+    prompt = "Version (without the v)"
+    default = ""
+```
+
+More ready-made entries, grouped by system tools, Docker, software
+development, networking, Kubernetes/cloud, databases, and security/crypto,
+are in EXAMPLES.md:
+https://github.com/CodeStrux/exc-launcher/blob/main/EXAMPLES.md
+
+---------------------------------------------------------------------------
+
+## 9. Shell completion
+
+```sh
+eval "$(exc completions zsh)"            # in ~/.zshrc, after compinit
+exc completions zsh > "${fpath[1]}/_exc" # or install as an autoload function
+```
+
+Only zsh is supported. Completion reads command and profile names from the
+config every time Tab is pressed, honoring a `--config` already typed on the
+line, so there is nothing to regenerate after editing the config.

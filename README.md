@@ -133,6 +133,27 @@ the same limitation any non-sourced shell script has.
 development, networking, Kubernetes/cloud, databases, and security/crypto —
 for filling out your own config beyond the starter set.
 
+## Using exc with AI assistants
+
+[`llms-full.txt`](llms-full.txt) is a single-file reference written for
+LLMs and coding agents (Claude, Cursor, Copilot, etc.). It covers the full
+config schema, how commands and placeholders run, the CLI and its exit
+codes, `exc validate` JSON output, and a complete example project config.
+[`llms.txt`](llms.txt) is a short index of it, following the
+[llms.txt](https://llmstxt.org) convention.
+
+Point your assistant at the raw file and ask it to build a menu for your
+project:
+
+```text
+Read https://raw.githubusercontent.com/CodeStrux/exc-launcher/main/llms-full.txt
+and create an exc.toml for this repo with our docker, git, and test tasks.
+```
+
+The agent should write `exc.toml` at the repo root and check it with
+`exc --config exc.toml validate --strict`. You then launch it with
+`exc --config exc.toml`.
+
 ## Usage
 
 ```sh
