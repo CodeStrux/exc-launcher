@@ -273,8 +273,8 @@ points, not gospel.
 
   [[profiles.commands]]
   name = "speedtest"
-  description = "Run a quick internet speed test"
-  command = "curl -s https://raw.githubusercontent.com/sivel/speedtest-cli/master/speedtest.py | python3 -"
+  description = "Measure download speed with a 25 MB test file (no script is downloaded or run)"
+  command = "curl -s -o /dev/null -w '%{speed_download}\\n' 'https://speed.cloudflare.com/__down?bytes=25000000' | awk '{ printf \"Download: %.1f Mbit/s\\n\", $1 * 8 / 1000000 }'"
 ```
 
 ## Kubernetes & cloud

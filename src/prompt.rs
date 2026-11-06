@@ -1,9 +1,8 @@
-use std::collections::HashMap;
 use std::io::{self, Write};
 
 use anyhow::Result;
 
-use crate::config::Param;
+use crate::config::{Param, ParamValues};
 
 /// Abstraction over "read a line of visible text", so prompting logic is
 /// unit-testable without touching real stdin.
@@ -30,9 +29,10 @@ fn format_prompt(p: &Param) -> String {
 
 /// Prompt for each declared param. Visible params are read via `source`;
 /// `secret` params are always read via `rpassword` (masked), regardless of
-/// `source`, since masking must talk to the real terminal.
-pub fn prompt_for_params(params: &[Param], source: &mut dyn LineSource) -> Result<HashMap<String, String>> {
-    let mut values = HashMap::new();
+/// `source`, since masking must talk to the real terminal. Secret values are
+/// kept apart from visible ones so they never get spliced into the script.
+pub fn prompt_for_params(params: &[Param], source: &mut dyn LineSource) -> Result<ParamValues> {
+    let mut values = ParamValues::default();
     for p in params {
         let raw = if p.secret {
             rpassword::prompt_password(format!("{}: ", p.prompt))?
@@ -46,7 +46,8 @@ pub fn prompt_for_params(params: &[Param], source: &mut dyn LineSource) -> Resul
         } else {
             raw
         };
-        values.insert(p.name.clone(), resolved);
+        let target = if p.secret { &mut values.secret } else { &mut values.visible };
+        target.insert(p.name.clone(), resolved);
     }
     Ok(values)
 }
@@ -87,7 +88,7 @@ mod tests {
         let params = vec![param("domain", "Domain", Some(""))];
         let mut source = MockSource::new(&["example.com"]);
         let values = prompt_for_params(&params, &mut source).unwrap();
-        assert_eq!(values.get("domain").unwrap(), "example.com");
+        assert_eq!(values.visible.get("domain").unwrap(), "example.com");
     }
 
     #[test]
@@ -95,7 +96,7 @@ mod tests {
         let params = vec![param("length", "Password length", Some("20"))];
         let mut source = MockSource::new(&[""]);
         let values = prompt_for_params(&params, &mut source).unwrap();
-        assert_eq!(values.get("length").unwrap(), "20");
+        assert_eq!(values.visible.get("length").unwrap(), "20");
     }
 
     #[test]
@@ -103,6 +104,6 @@ mod tests {
         let params = vec![param("note", "Note", None)];
         let mut source = MockSource::new(&[""]);
         let values = prompt_for_params(&params, &mut source).unwrap();
-        assert_eq!(values.get("note").unwrap(), "");
+        assert_eq!(values.visible.get("note").unwrap(), "");
     }
 }

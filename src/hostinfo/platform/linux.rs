@@ -126,14 +126,17 @@ fn gpu_name_from_sysfs() -> Option<String> {
 }
 
 fn gpu_name_from_lspci() -> Option<String> {
-    let out = std::process::Command::new("lspci").arg("-mm").output().ok()?;
+    let lspci = ["/usr/bin/lspci", "/usr/sbin/lspci", "/bin/lspci", "/sbin/lspci"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())?;
+    let out = std::process::Command::new(lspci).arg("-mm").output().ok()?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
     text.lines()
         .find(|line| line.contains("VGA") || line.contains("3D controller"))
-        .map(|line| line.to_string())
+        .map(|line| crate::sanitize::term_safe(line).into_owned())
 }
 
 pub fn gpu_name() -> Option<String> {

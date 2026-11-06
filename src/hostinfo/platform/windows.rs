@@ -112,7 +112,7 @@ pub fn cpu_percent() -> Option<f32> {
     let (idle2, kernel2, user2) = get_system_times()?;
 
     let idle_delta = idle2.saturating_sub(idle1);
-    let total_delta = kernel2.saturating_sub(kernel1) + user2.saturating_sub(user1);
+    let total_delta = kernel2.saturating_sub(kernel1).saturating_add(user2.saturating_sub(user1));
     if total_delta == 0 {
         return None;
     }
@@ -168,8 +168,8 @@ pub fn local_time_string() -> Option<String> {
 
     // `Bias` is minutes *west* of UTC; local = UTC - bias, so the
     // UTC-relative (east-positive) offset is the negation, adjusted for DST.
-    let bias = tz.bias + if tz_id == TIME_ZONE_ID_DAYLIGHT { tz.daylight_bias } else { 0 };
-    let offset_mins = -bias;
+    let bias = tz.bias.saturating_add(if tz_id == TIME_ZONE_ID_DAYLIGHT { tz.daylight_bias } else { 0 });
+    let offset_mins = bias.saturating_neg();
     let sign = if offset_mins >= 0 { '+' } else { '-' };
     Some(format!(
         "{:02}:{:02}:{:02} (UTC{sign}{:02}:{:02})",
@@ -201,6 +201,6 @@ fn gpu_name_uncached() -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let name = crate::sanitize::term_safe(String::from_utf8_lossy(&out.stdout).trim()).into_owned();
     if name.is_empty() { None } else { Some(name) }
 }

@@ -183,8 +183,20 @@ pub fn resolve_theme_file_path(theme_file: &str, config_dir: &Path) -> PathBuf {
     }
 }
 
+/// Largest theme file read; a palette is a few hundred bytes.
+const MAX_THEME_FILE_BYTES: u64 = 64 * 1024;
+
+/// Only regular files are read, and at most [`MAX_THEME_FILE_BYTES`] of
+/// them, so a `theme_file` pointing at `/dev/zero`, a FIFO or `/dev/stdin`
+/// can't hang or exhaust memory.
 pub fn load_theme_file(path: &Path) -> Option<CustomTheme> {
-    let raw = std::fs::read_to_string(path).ok()?;
+    use std::io::Read;
+
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    std::fs::File::open(path).ok()?.take(MAX_THEME_FILE_BYTES).read_to_string(&mut raw).ok()?;
     toml::from_str(&raw).ok()
 }
 
@@ -295,5 +307,12 @@ mod tests {
         };
         let bad = custom.invalid_fields();
         assert_eq!(bad, vec![("accent", "nonsense")]);
+    }
+
+    #[test]
+    fn theme_file_must_be_a_regular_file() {
+        assert!(load_theme_file(Path::new("themes")).is_none());
+        #[cfg(unix)]
+        assert!(load_theme_file(Path::new("/dev/zero")).is_none());
     }
 }

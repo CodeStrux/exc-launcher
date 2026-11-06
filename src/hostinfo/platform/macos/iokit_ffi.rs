@@ -18,6 +18,7 @@ pub type CFNumberRef = *const c_void;
 pub type CFNumberType = c_int;
 pub type Boolean = c_uchar;
 pub type CFStringEncoding = u32;
+pub type CFTypeID = std::os::raw::c_ulong;
 
 pub const K_CF_STRING_ENCODING_UTF8: CFStringEncoding = 0x0800_0100;
 pub const K_CF_NUMBER_SINT32_TYPE: CFNumberType = 3;
@@ -26,6 +27,9 @@ unsafe extern "C" {
     pub static kCFAllocatorDefault: CFAllocatorRef;
 
     pub fn CFRelease(cf: CFTypeRef);
+    pub fn CFGetTypeID(cf: CFTypeRef) -> CFTypeID;
+    pub fn CFNumberGetTypeID() -> CFTypeID;
+    pub fn CFBooleanGetTypeID() -> CFTypeID;
     pub fn CFArrayGetCount(array: CFArrayRef) -> CFIndex;
     pub fn CFArrayGetValueAtIndex(array: CFArrayRef, idx: CFIndex) -> *const c_void;
     pub fn CFStringCreateWithCString(

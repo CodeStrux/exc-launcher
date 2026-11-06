@@ -42,10 +42,10 @@ pub struct SystemInfo {
 
 #[cfg(target_os = "macos")]
 fn host_model() -> String {
-    if let Ok(out) = std::process::Command::new("sysctl").args(["-n", "hw.model"]).output()
+    if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.model"]).output()
         && out.status.success()
     {
-        let model = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let model = crate::sanitize::term_safe(String::from_utf8_lossy(&out.stdout).trim()).into_owned();
         if !model.is_empty() {
             return model;
         }

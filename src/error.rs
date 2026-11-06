@@ -21,10 +21,20 @@ pub enum ConfigError {
         #[source]
         source: Box<toml::de::Error>,
     },
+
+    #[error(
+        "could not determine the default config path: XDG_CONFIG_HOME is unset or not absolute, and no home directory was found\nhint: pass --config <path>"
+    )]
+    NoConfigDir,
+
+    /// `detail` must already be escaped (it can quote the offending value).
+    #[error("invalid config at {path}: {field} {detail}", path = .path.display())]
+    Invalid { path: PathBuf, field: String, detail: String },
 }
 
 impl ConfigError {
-    /// Exit code contract: config not found / unreadable / unparsable -> 2.
+    /// Exit code contract: config not found / unreadable / unparsable /
+    /// invalid -> 2.
     pub fn exit_code(&self) -> i32 {
         2
     }

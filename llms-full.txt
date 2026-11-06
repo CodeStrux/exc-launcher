@@ -9,7 +9,7 @@
 This file is written for AI assistants (Claude, Cursor, Copilot, ChatGPT, ...)
 that need to install exc, generate or edit exc config files for a user's
 project, validate them, and run commands non-interactively. Everything here
-reflects exc 0.8.x. When in doubt, `exc --help` and `exc <subcommand> --help`
+reflects exc 0.9.x. When in doubt, `exc --help` and `exc <subcommand> --help`
 are authoritative.
 
 - Repository: https://github.com/CodeStrux/exc-launcher
@@ -22,7 +22,7 @@ are authoritative.
 ## 1. Install
 
 ```sh
-cargo install exc-launcher      # installs the `exc` binary
+cargo install --locked exc-launcher   # installs the `exc` binary
 ```
 
 Prebuilt binaries (Linux/macOS, x86_64 and arm64) are on the GitHub releases
@@ -99,7 +99,7 @@ description = "Build tasks"     # optional; shown by `exc list`
     name = "tag"                # REQUIRED; matches {{tag}} in `command`
     prompt = "Image tag"        # REQUIRED; question shown to the user
     default = "myapp:dev"       # optional; used when the user just presses Enter
-    secret = false              # optional; true = masked input (tokens, passwords)
+    secret = false              # optional; true = masked input, passed via env (see 4)
 ```
 
 ### Field reference
@@ -119,7 +119,7 @@ description = "Build tasks"     # optional; shown by `exc list`
 | `[[profiles.commands.params]]` | `name` | string | yes | Placeholder name, use `[A-Za-z0-9_]` only |
 | `[[profiles.commands.params]]` | `prompt` | string | yes | Prompt text |
 | `[[profiles.commands.params]]` | `default` | string | no | Value used on empty input; shown as `Prompt [default]:` |
-| `[[profiles.commands.params]]` | `secret` | bool | no | Masked input, default `false` |
+| `[[profiles.commands.params]]` | `secret` | bool | no | Masked input, passed as env var `EXC_SECRET_<name>` (see section 4); default `false` |
 
 Unknown keys are ignored by the parser, so typos in optional field names fail
 silently. Stick exactly to the names above.
@@ -131,16 +131,27 @@ silently. Stick exactly to the names above.
 1. When a command is chosen, exc prompts for each declared param in the order
    the params are declared. An empty answer uses `default` (or the empty
    string if there is no default).
-2. Every `{{name}}` in `command` is replaced with the raw value, as plain text.
-   Values are NOT shell-quoted. Add quotes in the template where a value
-   could contain spaces or shell metacharacters: `git commit -m "{{message}}"`.
+2. Every `{{name}}` in `command` is replaced with the raw value, as plain text,
+   in a single pass (a value that itself contains `{{x}}` is not expanded
+   again). Values are NOT shell-quoted. Add quotes in the template where a
+   value could contain spaces or shell metacharacters:
+   `git commit -m "{{message}}"`.
+   Secret params (`secret = true`) are the exception: `{{token}}` becomes
+   `${EXC_SECRET_token}` and the value is passed only in the environment of
+   the `sh -c` process, never in the command text, so it doesn't show in the
+   announced command or in `ps`. Put secret placeholders in double quotes,
+   never single quotes (`'${...}'` doesn't expand):
+   `printf '%s' "{{token}}" | docker login --password-stdin`. Every child
+   process inherits `EXC_SECRET_<name>`. A secret param's name must match
+   `[A-Za-z_][A-Za-z0-9_]*`.
 3. The expanded string runs as `sh -c "<expanded>"` (POSIX `sh`, not bash or
    zsh: avoid bash-only syntax like `[[ ]]`, arrays, `source`; use `.`).
 4. On Unix, exc replaces its own process with `sh` (exec). stdio is inherited,
    so interactive programs (ssh, `docker exec -it`, sudo prompts, fzf) work,
    and the command's exit code becomes exc's exit code.
 5. Before running, exc clears the screen and prints
-   `Running [<id>] <name>` and `$ <expanded command>`.
+   `Running [<id>] <name>` and `$ <expanded command>` (secrets appear as
+   `${EXC_SECRET_<name>}`; control characters are shown escaped).
 6. The working directory is wherever `exc` was invoked, not the config file's
    directory. For project configs, either tell the user to run exc from the
    repo root or `cd` explicitly inside the command.
@@ -200,6 +211,8 @@ exc validate [--strict] [--format text|json]
 exc init [--force]           Write the starter config to the DEFAULT path (ignores --config)
 exc sysinfo                  Print OS/hardware info panel
 exc man                      Print a roff man page to stdout
+exc llm [--url|--instructions]
+                             Print the llms.txt URL and/or instructions for an LLM to use it
 exc completions zsh          Print a zsh completion script
 
 Global flags (accepted before or after the subcommand):
@@ -221,7 +234,7 @@ a substring of several, exc prints the candidates as `profile/name` and exits
 |---|---|
 | 0 | Success (validate: no errors, and no warnings under `--strict`) |
 | 1 | Validation failed, unknown/ambiguous command or id, unknown profile, `init` target already exists |
-| 2 | Config file not found, unreadable, or not valid TOML/schema |
+| 2 | Config file not found, unreadable, not valid TOML/schema, or a displayed field (name, label, description, prompt, default, `[meta] title`) contains a control or bidi-override character |
 | other | When a command runs, exc exits with that command's own exit code |
 
 ### `exc validate --format json` output
@@ -248,11 +261,14 @@ A JSON array (empty `[]` when clean), errors sorted before warnings:
 | `empty-command` | error | `command` is empty or whitespace |
 | `unresolved-placeholder` | error | `{{x}}` used with no param named `x`; add the param or remove the placeholder |
 | `invalid-theme-color` | error | A theme color is not `#rrggbb` or a named color |
+| `duplicate-param` | error | A command declares two params with the same name |
+| `invalid-secret-name` | error | A secret param's name isn't `[A-Za-z_][A-Za-z0-9_]*` (it becomes an env-var name) |
+| `secret-in-single-quotes` | error | A secret `{{name}}` sits inside `'...'`, where `${EXC_SECRET_name}` won't expand; use double quotes |
 | `unused-param` | warning | A param is declared but `{{name}}` isn't in the command |
 | `empty-profile` | warning | No profiles at all, or a profile with zero commands |
 | `unknown-theme` | warning | `[meta] theme` not in default/dark/mono |
 | `theme-file-ignored` | warning | Both `[theme]` and `theme_file` set; inline table wins |
-| `theme-file-not-found` | warning | `theme_file` path doesn't exist |
+| `theme-file-not-found` | warning | `theme_file` path doesn't exist or isn't a regular file |
 | `theme-file-parse-error` | warning | `theme_file` isn't a valid palette TOML |
 
 A TOML syntax error is reported on stderr (with line/column) and exits 2.
@@ -409,7 +425,7 @@ description = "Image and compose stack"
   [[profiles.commands]]
   name = "docker-push"
   description = "Log in to the registry and push a tag"
-  command = "printf '%s' '{{token}}' | docker login ghcr.io -u {{user}} --password-stdin && docker tag acme-api:{{tag}} ghcr.io/{{user}}/acme-api:{{tag}} && docker push ghcr.io/{{user}}/acme-api:{{tag}}"
+  command = "printf '%s' \"{{token}}\" | docker login ghcr.io -u {{user}} --password-stdin && docker tag acme-api:{{tag}} ghcr.io/{{user}}/acme-api:{{tag}} && docker push ghcr.io/{{user}}/acme-api:{{tag}}"
 
     [[profiles.commands.params]]
     name = "user"

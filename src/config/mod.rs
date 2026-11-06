@@ -1,8 +1,11 @@
 pub mod validate;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use regex::{Captures, Regex};
 use serde::Deserialize;
 
 use crate::error::ConfigError;
@@ -127,13 +130,19 @@ pub fn locate_global_id(profiles: &[Profile], id: usize) -> Option<(usize, usize
     None
 }
 
-pub fn default_config_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(xdg).join("exc/config.toml");
+pub fn default_config_path() -> Result<PathBuf, ConfigError> {
+    config_path_from(std::env::var_os("XDG_CONFIG_HOME"), dirs::home_dir()).ok_or(ConfigError::NoConfigDir)
+}
+
+/// `$XDG_CONFIG_HOME/exc/config.toml`, else `$HOME/.config/exc/config.toml`.
+/// Per the XDG spec an empty or relative `XDG_CONFIG_HOME` is ignored; with
+/// no usable home directory either there is no default (rather than one
+/// relative to whatever the current directory happens to be).
+fn config_path_from(xdg: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg.map(PathBuf::from).filter(|p| p.is_absolute()) {
+        return Some(xdg.join("exc/config.toml"));
     }
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config/exc/config.toml")
+    home.filter(|h| h.is_absolute()).map(|h| h.join(".config/exc/config.toml"))
 }
 
 pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
@@ -148,16 +157,104 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
         path: path.to_path_buf(),
         source: Box::new(source),
     })?;
+    if let Some((field, value)) = first_unsafe_display_field(&config) {
+        return Err(ConfigError::Invalid {
+            path: path.to_path_buf(),
+            field,
+            detail: format!("contains a control or bidi-override character: {value:?}"),
+        });
+    }
     Ok(config)
 }
 
-/// Expand `{{param}}` placeholders in `template` using `values`.
-pub fn expand_template(template: &str, values: &HashMap<String, String>) -> String {
-    let mut out = template.to_string();
-    for (k, v) in values {
-        out = out.replace(&format!("{{{{{k}}}}}"), v);
+/// The first text field that gets printed to the terminal (names, labels,
+/// descriptions, prompts, defaults, the `[meta]` title) holding a control
+/// character or a bidi override, which could inject terminal escape
+/// sequences or disguise what's shown. `command` itself isn't checked here:
+/// it may legitimately contain such characters, and it's escaped when
+/// announced instead.
+fn first_unsafe_display_field(cfg: &Config) -> Option<(String, String)> {
+    let unsafe_text = |s: &str| s.chars().any(|c| c.is_control() || crate::sanitize::is_bidi_control(c));
+    let mut fields: Vec<(String, &str)> = Vec::new();
+    if let Some(title) = &cfg.meta.title {
+        fields.push(("[meta] title".to_string(), title));
     }
-    out
+    for (pi, p) in cfg.profiles.iter().enumerate() {
+        let at = format!("profiles[{pi}]");
+        fields.push((format!("{at}.name"), &p.name));
+        if let Some(label) = &p.label {
+            fields.push((format!("{at}.label"), label));
+        }
+        if let Some(desc) = &p.description {
+            fields.push((format!("{at}.description"), desc));
+        }
+        for (ci, c) in p.commands.iter().enumerate() {
+            let at = format!("{at}.commands[{ci}]");
+            fields.push((format!("{at}.name"), &c.name));
+            fields.push((format!("{at}.description"), &c.description));
+            for (ki, param) in c.params.iter().enumerate() {
+                let at = format!("{at}.params[{ki}]");
+                fields.push((format!("{at}.name"), &param.name));
+                fields.push((format!("{at}.prompt"), &param.prompt));
+                if let Some(default) = &param.default {
+                    fields.push((format!("{at}.default"), default));
+                }
+            }
+        }
+    }
+    fields.into_iter().find(|(_, v)| unsafe_text(v)).map(|(f, v)| (f, v.to_string()))
+}
+
+/// Matches a `{{name}}` placeholder; group 1 is the param name.
+pub(crate) fn placeholder_regex() -> &'static Regex {
+    static RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{\{(\w+)\}\}").expect("static regex is valid"));
+    &RE
+}
+
+/// Prefix of the environment variable a `secret = true` param's value is
+/// passed through: `{{token}}` becomes `${EXC_SECRET_token}` in the script.
+pub const SECRET_ENV_PREFIX: &str = "EXC_SECRET_";
+
+/// Whether `name` can be used as a POSIX environment variable name
+/// (`^[A-Za-z_][A-Za-z0-9_]*$`), as a secret param's name must be.
+pub fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Values collected for a command's params, split by the param's `secret`
+/// flag so secret values can be kept out of the script text.
+#[derive(Debug, Default, Clone)]
+pub struct ParamValues {
+    pub visible: HashMap<String, String>,
+    pub secret: HashMap<String, String>,
+}
+
+/// Expand `{{param}}` placeholders in `template` in a single pass over the
+/// original text, so a value that itself contains `{{other}}` is never
+/// re-expanded. Visible values are spliced in as-is (unquoted, by design);
+/// secret ones become an `${EXC_SECRET_<name>}` reference instead, and their
+/// values are returned as the environment to run the script with, so they
+/// never appear in the announced command line or in the `sh -c` argv.
+/// Unknown placeholders are left untouched.
+pub fn build_invocation(template: &str, v: &ParamValues) -> (String, Vec<(String, String)>) {
+    let script = placeholder_regex()
+        .replace_all(template, |caps: &Captures| {
+            let name = &caps[1];
+            if v.secret.contains_key(name) {
+                format!("${{{SECRET_ENV_PREFIX}{name}}}")
+            } else if let Some(value) = v.visible.get(name) {
+                value.clone()
+            } else {
+                caps[0].to_string()
+            }
+        })
+        .into_owned();
+    let mut envs: Vec<(String, String)> =
+        v.secret.iter().map(|(k, val)| (format!("{SECRET_ENV_PREFIX}{k}"), val.clone())).collect();
+    envs.sort();
+    (script, envs)
 }
 
 #[cfg(test)]
@@ -181,18 +278,86 @@ mod tests {
     }
 
     #[test]
-    fn expand_template_replaces_placeholders() {
-        let mut values = HashMap::new();
-        values.insert("domain".to_string(), "example.com".to_string());
-        let out = expand_template("openssl s_client -connect {{domain}}:443", &values);
-        assert_eq!(out, "openssl s_client -connect example.com:443");
+    fn default_path_ignores_empty_or_relative_xdg() {
+        let home = Some(PathBuf::from("/home/u"));
+        for xdg in ["", "rel"] {
+            let path = config_path_from(Some(xdg.into()), home.clone()).unwrap();
+            assert!(path.is_absolute(), "XDG_CONFIG_HOME={xdg:?} gave {path:?}");
+            assert_eq!(path, PathBuf::from("/home/u/.config/exc/config.toml"));
+        }
+        assert_eq!(
+            config_path_from(Some("/x".into()), home).unwrap(),
+            PathBuf::from("/x/exc/config.toml")
+        );
+        assert_eq!(config_path_from(Some("rel".into()), None), None);
+        assert!(default_config_path().map_or(true, |p| p.is_absolute()));
     }
 
     #[test]
-    fn expand_template_leaves_unresolved_placeholders_untouched() {
-        let values = HashMap::new();
-        let out = expand_template("echo {{missing}}", &values);
-        assert_eq!(out, "echo {{missing}}");
+    fn load_rejects_control_characters_in_display_fields() {
+        let err = load_config(Path::new("tests/fixtures/control_chars.toml")).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, ConfigError::Invalid { .. }));
+        assert!(!msg.contains('\u{1b}'), "message must not carry a raw ESC: {msg:?}");
+        assert!(msg.contains("\\u{1b}"), "{msg}");
+    }
+
+    #[test]
+    fn load_allows_control_characters_in_command() {
+        let dir = std::env::temp_dir().join(format!("exc-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cmd_ctrl.toml");
+        std::fs::write(&path, "[[profiles]]\nname = \"p\"\n[[profiles.commands]]\nname = \"c\"\ncommand = \"printf '\\u001B[1m'\"\n").unwrap();
+        assert!(load_config(&path).is_ok());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    fn values(visible: &[(&str, &str)], secret: &[(&str, &str)]) -> ParamValues {
+        let map = |kv: &[(&str, &str)]| kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        ParamValues { visible: map(visible), secret: map(secret) }
+    }
+
+    #[test]
+    fn build_invocation_replaces_visible_placeholders() {
+        let v = values(&[("domain", "example.com")], &[]);
+        let (script, envs) = build_invocation("openssl s_client -connect {{domain}}:443", &v);
+        assert_eq!(script, "openssl s_client -connect example.com:443");
+        assert!(envs.is_empty());
+    }
+
+    #[test]
+    fn build_invocation_leaves_unresolved_placeholders_untouched() {
+        let (script, _) = build_invocation("echo {{missing}}", &ParamValues::default());
+        assert_eq!(script, "echo {{missing}}");
+    }
+
+    #[test]
+    fn build_invocation_passes_secrets_by_env_reference_only() {
+        let v = values(&[("host", "api.example.com")], &[("token", "s3cr3t")]);
+        let (script, envs) = build_invocation("curl -H \"Bearer {{token}}\" {{host}}", &v);
+        assert_eq!(script, "curl -H \"Bearer ${EXC_SECRET_token}\" api.example.com");
+        assert!(!script.contains("s3cr3t"));
+        assert_eq!(envs, vec![("EXC_SECRET_token".to_string(), "s3cr3t".to_string())]);
+    }
+
+    #[test]
+    fn build_invocation_is_single_pass() {
+        // A visible value that looks like a placeholder must not be expanded
+        // again, least of all into a secret's value or env reference.
+        let v = values(&[("a", "{{b}}"), ("b", "B")], &[("token", "s3cr3t")]);
+        assert_eq!(build_invocation("{{a}} {{b}}", &v).0, "{{b}} B");
+        let v = values(&[("a", "{{token}}")], &[("token", "s3cr3t")]);
+        assert_eq!(build_invocation("echo {{a}}", &v).0, "echo {{token}}");
+    }
+
+    #[test]
+    fn env_name_rules() {
+        for ok in ["token", "_x", "API_TOKEN_2"] {
+            assert!(is_valid_env_name(ok), "{ok}");
+        }
+        for bad in ["", "2fa", "tök", "a-b"] {
+            assert!(!is_valid_env_name(bad), "{bad}");
+        }
     }
 
     /// Regression coverage for the example config shipped at the repo root:
@@ -212,7 +377,7 @@ mod tests {
         assert_eq!(cmd("gen-password"), "openssl rand -base64 {{length}} | tr -d '\\n'; echo");
         assert_eq!(
             cmd("gpg-decrypt"),
-            r#"file=$(fzf --query '.gpg'); [ -z "$file" ] && echo "No file selected" >&2 || gpg --trust-model always --output "${file%.gpg}" --decrypt "$file""#
+            r#"file=$(fzf --query '.gpg'); [ -z "$file" ] && echo "No file selected" >&2 || gpg --output "${file%.gpg}" --decrypt "$file""#
         );
         assert!(cmd("gen-hex-secret").contains(r#"require('crypto').randomBytes(32).toString('hex')"#));
     }

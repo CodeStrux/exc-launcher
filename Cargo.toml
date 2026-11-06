@@ -1,6 +1,6 @@
 [package]
 name = "exc-launcher"
-version = "0.8.0"
+version = "0.9.1"
 edition = "2024"
 rust-version = "1.95"
 description = "A fast, lightweight terminal menu launcher for automating everyday commands and project-specific tasks"
@@ -14,7 +14,7 @@ categories = ["command-line-utilities"]
 # there's no git commit history to diff against, so these must be excluded
 # here explicitly too. `local/` in particular holds real hosts/VPN certs used
 # for day-to-day dev testing and must never end up in a published crate.
-exclude = ["/local", "/qodana.yaml", "/resume", "/.idea", "/demo"]
+exclude = ["/local", "/qodana.yaml", "/resume", "/.idea", "/.vscode", "/.env*", "/target", "/demo"]
 
 [[bin]]
 name = "exc"

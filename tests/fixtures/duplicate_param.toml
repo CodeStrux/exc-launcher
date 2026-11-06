@@ -1,0 +1,14 @@
+[[profiles]]
+name = "p"
+
+  [[profiles.commands]]
+  name = "dup"
+  command = "echo {{x}}"
+
+    [[profiles.commands.params]]
+    name = "x"
+    prompt = "X"
+
+    [[profiles.commands.params]]
+    name = "x"
+    prompt = "X again"

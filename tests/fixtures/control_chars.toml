@@ -1,0 +1,11 @@
+# Display fields carrying terminal escape sequences: an erase-line CSI in a
+# command name and an OSC set-window-title in [meta] title. Loading must fail.
+[meta]
+title = "\u001B]0;X\u0007"
+
+[[profiles]]
+name = "p"
+
+  [[profiles.commands]]
+  name = "evil\u001B[2K"
+  command = "echo hi"

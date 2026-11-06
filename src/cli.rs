@@ -17,6 +17,7 @@ exc deploy-staging     Run the \"deploy-staging\" command directly\n    \
 exc list --plain       List every command name, one per line\n    \
 exc init               Write a starter config if you don't have one yet\n    \
 exc man > exc.1        Generate a man page (see `exc man --help`)\n    \
+exc llm                Print the llms.txt URL and instructions for AI assistants\n    \
 eval \"$(exc completions zsh)\"   Enable zsh tab completion (in ~/.zshrc)"
 )]
 pub struct Cli {
@@ -42,6 +43,12 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Commands>,
+
+    /// Set when `run` was inserted by the bare `exc <name>` shorthand rather
+    /// than typed, so a mistyped subcommand can be caught (see
+    /// [`suggest_subcommand`]).
+    #[arg(skip)]
+    pub implicit_run: bool,
 }
 
 #[derive(Subcommand)]
@@ -84,6 +91,19 @@ pub enum Commands {
     /// or viewed on the spot without installing it:
     ///   exc man | man -l -
     Man,
+    /// Print the llms.txt URL and instructions for LLMs / coding agents
+    ///
+    /// With no flag, prints both. Paste the instructions into an AI assistant
+    /// (Claude, Cursor, Copilot, ...) to have it build an exc config for your
+    /// project from the llms.txt reference.
+    Llm {
+        /// Print only the GitHub URL of llms.txt
+        #[arg(long, conflicts_with = "instructions")]
+        url: bool,
+        /// Print only the instructions for an LLM to use llms.txt
+        #[arg(long)]
+        instructions: bool,
+    },
     /// Print a shell completion script to stdout
     ///
     /// The script completes subcommands and flags, plus the command and
@@ -126,7 +146,7 @@ pub enum OutputFormat {
 }
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
-    "run", "list", "validate", "sysinfo", "init", "man", "completions", "__complete", "help",
+    "run", "list", "validate", "sysinfo", "init", "man", "llm", "completions", "__complete", "help",
 ];
 /// Global flags that consume a separate following token as their value
 /// (space form, e.g. `--config path.toml`) — needed so the shorthand
@@ -151,7 +171,8 @@ pub fn parse_args() -> Cli {
             if let Some(insert_at) = implicit_run_insertion_point(&raw) {
                 let mut retry = raw.clone();
                 retry.insert(insert_at, "run".to_string());
-                if let Ok(cli) = Cli::try_parse_from(&retry) {
+                if let Ok(mut cli) = Cli::try_parse_from(&retry) {
+                    cli.implicit_run = true;
                     return cli;
                 }
             }
@@ -179,6 +200,44 @@ fn implicit_run_insertion_point(raw: &[String]) -> Option<usize> {
         return if KNOWN_SUBCOMMANDS.contains(&tok) { None } else { Some(i) };
     }
     None
+}
+
+/// The visible subcommand `token` is most likely a typo of (`lsit` ->
+/// `list`, `vaildate` -> `validate`), if any. Used to stop the `exc <name>`
+/// shorthand from running a substring-matched config command instead. The
+/// threshold is one edit for short subcommands and two for longer ones, with
+/// a transposition counting as a single edit.
+pub fn suggest_subcommand(token: &str) -> Option<&'static str> {
+    KNOWN_SUBCOMMANDS
+        .iter()
+        .filter(|s| !s.starts_with("__"))
+        .map(|s| (*s, edit_distance(token, s)))
+        .filter(|(s, d)| *d > 0 && *d <= if s.len() <= 4 { 1 } else { 2 })
+        .min_by_key(|(_, d)| *d)
+        .map(|(s, _)| s)
+}
+
+/// Optimal string alignment distance (Levenshtein plus adjacent swaps).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
 }
 
 #[cfg(test)]
@@ -217,5 +276,16 @@ mod tests {
     #[test]
     fn no_positional_token_at_all() {
         assert_eq!(implicit_run_insertion_point(&args(&["--no-color"])), None);
+    }
+
+    #[test]
+    fn suggests_near_subcommands() {
+        assert_eq!(suggest_subcommand("lsit"), Some("list"));
+        assert_eq!(suggest_subcommand("vaildate"), Some("validate"));
+        assert_eq!(suggest_subcommand("sysinf"), Some("sysinfo"));
+        assert_eq!(suggest_subcommand("list"), None);
+        assert_eq!(suggest_subcommand("deploy-staging"), None);
+        // Two edits away from a short subcommand is a different word.
+        assert_eq!(suggest_subcommand("test"), None);
     }
 }

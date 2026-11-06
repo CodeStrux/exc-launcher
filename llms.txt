@@ -1,6 +1,6 @@
 # exc (exc-launcher)
 
-> exc is a fast, keyboard-driven terminal menu launcher configured from one TOML file. Each entry is a named shell command with optional `{{placeholder}}` params prompted at run time. It works as an everyday command menu or as a per-project task menu (docker builds, git housekeeping, deploys). Install with `cargo install exc-launcher` (binary: `exc`).
+> exc is a fast, keyboard-driven terminal menu launcher configured from one TOML file. Each entry is a named shell command with optional `{{placeholder}}` params prompted at run time. It works as an everyday command menu or as a per-project task menu (docker builds, git housekeeping, deploys). Install with `cargo install --locked exc-launcher` (binary: `exc`). Secret params (`secret = true`) expand to `${EXC_SECRET_<name>}` and their value is passed only via the environment, so never single-quote them.
 
 Key facts for agents: the default config is `~/.config/exc/config.toml`; project-local configs (conventionally `exc.toml` at the repo root) must be passed with `--config` because there is no auto-discovery. `exc init` always writes to the default path. Validate with `exc --config <file> validate --strict --format json`.
 

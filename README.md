@@ -22,12 +22,14 @@ host.
 ## Install
 
 ```sh
-cargo install exc-launcher   # published crate name; installs the `exc` binary
+cargo install --locked exc-launcher   # published crate name; installs the `exc` binary
 ```
 
 Or download a prebuilt binary (Linux and macOS, x86_64 and arm64) from the
 [releases page](https://github.com/CodeStrux/exc-launcher/releases).
 Each archive contains `exc`, its man page `exc.1`, and an example `config.toml`.
+Release archives carry a signed build-provenance attestation, which you can
+check with `gh attestation verify exc-<version>-<target>.tar.gz --repo CodeStrux/exc-launcher`.
 
 Or build from a clone of this repo:
 
@@ -116,6 +118,31 @@ description = "..."       # optional; shown by `exc list`
     secret = false            # true masks input (rpassword) for things like tokens
 ```
 
+### Secret params
+
+A `secret = true` param's value never appears in the command text. Its
+placeholder expands to an environment-variable reference instead, and the
+value itself is passed only through the environment of the `sh -c` child:
+
+```toml
+command = 'curl -H "Authorization: Bearer {{token}}" https://api.example.com'
+# runs as: curl -H "Authorization: Bearer ${EXC_SECRET_token}" https://api.example.com
+# with EXC_SECRET_token=<the value you typed> in its environment
+```
+
+So the `$ ...` line exc prints before running shows `${EXC_SECRET_token}`,
+and the value is not visible to other users through `ps` or
+`/proc/<pid>/cmdline`. Keep in mind:
+
+- Don't put a secret placeholder inside single quotes (`'{{token}}'`): the
+  shell doesn't expand `${...}` there. Use double quotes, which also keep a
+  value with spaces in one piece. `exc validate` reports single-quoted
+  secrets as `secret-in-single-quotes`.
+- A secret param's name must be a valid env-var name
+  (`[A-Za-z_][A-Za-z0-9_]*`); `exc validate` reports `invalid-secret-name`.
+- Every process the command starts inherits `EXC_SECRET_<name>` in its
+  environment.
+
 Commands run via `sh -c "<expanded command>"` with stdio fully inherited, so
 `ssh`, `fzf`, interactive `sudo` prompts, etc. all work as expected. Multi-
 statement commands joined with `;` run every statement regardless of earlier
@@ -150,6 +177,10 @@ Read https://raw.githubusercontent.com/CodeStrux/exc-launcher/main/llms-full.txt
 and create an exc.toml for this repo with our docker, git, and test tasks.
 ```
 
+`exc llm` prints the [llms.txt](https://github.com/CodeStrux/exc-launcher/blob/main/llms.txt)
+URL together with ready-to-paste instructions for your assistant; `exc llm --url`
+or `exc llm --instructions` prints just one of them.
+
 The agent should write `exc.toml` at the repo root and check it with
 `exc --config exc.toml validate --strict`. You then launch it with
 `exc --config exc.toml`.
@@ -165,6 +196,7 @@ exc sysinfo
 exc validate [--strict] [--format text|json]
 exc init [--force]
 exc man                     # print a roff(7) man page to stdout, see Man page below
+exc llm [--url|--instructions]  # print the llms.txt URL and instructions for AI assistants
 exc completions zsh         # print a zsh completion script, see Shell completion below
 
 # global flags
@@ -209,7 +241,10 @@ with a different cost budget:
   patched into the panel once available - they never delay the picker
   opening. `exc sysinfo` instead does a single bounded fetch (1.5s) and
   simply omits these fields if that doesn't resolve in time, rather than
-  hanging the command.
+  hanging the command. The public IP comes from a plain-HTTP (not HTTPS)
+  request to `api.ipify.org`, the only network request exc makes on its
+  own. Set `EXC_NO_NETWORK=1` to turn it off (`--no-sysinfo` also skips it
+  in the picker, along with the rest of the panel).
 
 Every field beyond the original 7 is optional and simply omitted if it
 can't be determined on your platform (e.g. no battery present, no supported

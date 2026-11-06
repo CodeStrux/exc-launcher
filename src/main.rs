@@ -7,10 +7,11 @@ mod hostinfo;
 mod layout;
 mod picker;
 mod prompt;
+mod sanitize;
 mod theme;
 
 use std::io::{self, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::CommandFactory;
@@ -21,6 +22,15 @@ use error::ConfigError;
 use cli::{Cli, Commands, CompleteKind, OutputFormat, Shell};
 
 const STARTER_CONFIG: &str = include_str!("../config/starter.toml");
+const LLMS_TXT_URL: &str = "https://github.com/CodeStrux/exc-launcher/blob/main/llms.txt";
+const LLM_INSTRUCTIONS: &str = "\
+Read https://github.com/CodeStrux/exc-launcher/blob/main/llms.txt, the llms.txt index for exc
+(a terminal menu launcher configured from one TOML file), and follow its links, starting with
+llms-full.txt, the complete reference. Then create an exc.toml at the root of this repo with
+named commands for its common tasks (build, test, lint, git, docker, deploy), using
+{{placeholder}} params for values that change between runs. Check it with
+`exc --config exc.toml validate --strict --format json` and fix every reported issue until it
+returns no errors or warnings. The user launches it with `exc --config exc.toml`.";
 
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
@@ -45,18 +55,25 @@ fn run(cli: Cli) -> Result<i32> {
     match &cli.command {
         Some(Commands::Init { force }) => return cmd_init(*force),
         Some(Commands::Validate { strict, format }) => {
-            let path = cli.config.clone().unwrap_or_else(config::default_config_path);
+            let path = match config_path(&cli) {
+                Ok(path) => path,
+                Err(e) => return Ok(report_config_error(&e)),
+            };
             return cmd_validate(&path, *strict, *format);
         }
         // sysinfo works without a config file (config only supplies an optional [meta] title override).
         Some(Commands::Sysinfo) => return cmd_sysinfo(&cli),
         Some(Commands::Man) => return cmd_man(),
+        Some(Commands::Llm { url, instructions }) => return cmd_llm(*url, *instructions),
         Some(Commands::Completions { shell }) => return cmd_completions(*shell),
         Some(Commands::Complete { kind }) => return cmd_complete(&cli, *kind),
         _ => {}
     }
 
-    let path = cli.config.clone().unwrap_or_else(config::default_config_path);
+    let path = match config_path(&cli) {
+        Ok(path) => path,
+        Err(e) => return Ok(report_config_error(&e)),
+    };
     let cfg = match config::load_config(&path) {
         Ok(cfg) => cfg,
         // Only the bare interactive picker (no subcommand) offers to create a
@@ -68,23 +85,53 @@ fn run(cli: Cli) -> Result<i32> {
             ConfigPromptOutcome::DeclinedByUser => return Ok(0),
             ConfigPromptOutcome::NonInteractive => return Ok(2),
         },
-        Err(e) => {
-            eprintln!("error: {e}");
-            return Ok(e.exit_code());
-        }
+        Err(e) => return Ok(report_config_error(&e)),
     };
 
     match cli.command {
-        Some(Commands::Run { name }) => cmd_run(&cfg, &name),
+        Some(Commands::Run { name }) => cmd_run(&cfg, &name, cli.implicit_run),
         Some(Commands::List { profile, plain }) => cmd_list(&cfg, profile.as_deref(), plain),
         Some(Commands::Init { .. })
         | Some(Commands::Validate { .. })
         | Some(Commands::Sysinfo)
         | Some(Commands::Man)
+        | Some(Commands::Llm { .. })
         | Some(Commands::Completions { .. })
         | Some(Commands::Complete { .. }) => unreachable!(),
         None => cmd_picker(&cfg, &cli),
     }
+}
+
+/// `--config` if given, else the default path.
+fn config_path(cli: &Cli) -> Result<PathBuf, ConfigError> {
+    match &cli.config {
+        Some(path) => Ok(path.clone()),
+        None => config::default_config_path(),
+    }
+}
+
+fn report_config_error(e: &ConfigError) -> i32 {
+    eprintln!("error: {e}");
+    e.exit_code()
+}
+
+/// Writes the starter config owner-only (0600 on Unix). Without `overwrite`
+/// it uses `create_new`, which fails on an existing file and refuses to
+/// follow a symlink planted at `path`.
+fn write_starter_config(path: &Path, overwrite: bool) -> io::Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if overwrite {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)?.write_all(STARTER_CONFIG.as_bytes())
 }
 
 /// Renders a roff(7) man page for the whole CLI (top-level flags plus every
@@ -102,6 +149,17 @@ fn cmd_man() -> Result<i32> {
     Ok(0)
 }
 
+/// `--url` and `--instructions` each print just that piece (bare, so it can
+/// be piped into a clipboard tool); with neither flag both are printed.
+fn cmd_llm(url: bool, instructions: bool) -> Result<i32> {
+    match (url, instructions) {
+        (true, _) => println!("{LLMS_TXT_URL}"),
+        (_, true) => println!("{LLM_INSTRUCTIONS}"),
+        _ => println!("llms.txt: {LLMS_TXT_URL}\n\nInstructions for your AI assistant:\n\n{LLM_INSTRUCTIONS}"),
+    }
+    Ok(0)
+}
+
 fn cmd_completions(shell: Shell) -> Result<i32> {
     match shell {
         Shell::Zsh => print!("{}", completions::zsh_script()),
@@ -113,8 +171,7 @@ fn cmd_completions(shell: Shell) -> Result<i32> {
 /// calls on every Tab press. Any config problem just yields no candidates:
 /// completion must never print errors into the user's prompt.
 fn cmd_complete(cli: &Cli, kind: CompleteKind) -> Result<i32> {
-    let path = cli.config.clone().unwrap_or_else(config::default_config_path);
-    if let Ok(cfg) = config::load_config(&path) {
+    if let Ok(cfg) = config_path(cli).and_then(|path| config::load_config(&path)) {
         for line in completions::candidates(&cfg, kind) {
             println!("{line}");
         }
@@ -156,24 +213,33 @@ fn prompt_create_config(path: &Path) -> Result<ConfigPromptOutcome> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, STARTER_CONFIG)?;
+    write_starter_config(path, false)?;
     println!("wrote starter config to {}\n", path.display());
     Ok(ConfigPromptOutcome::Created(Box::new(config::load_config(path)?)))
 }
 
 fn cmd_init(force: bool) -> Result<i32> {
-    let path = config::default_config_path();
-    if path.exists() && !force {
+    let path = match config::default_config_path() {
+        Ok(path) => path,
+        Err(e) => return Ok(report_config_error(&e)),
+    };
+    let already_exists = || {
         eprintln!(
             "error: config already exists at {}\nhint: pass --force to overwrite",
             path.display()
         );
-        return Ok(1);
+        Ok(1)
+    };
+    if path.exists() && !force {
+        return already_exists();
     }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, STARTER_CONFIG)?;
+    match write_starter_config(&path, force) {
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return already_exists(),
+        result => result?,
+    }
     println!("wrote starter config to {}", path.display());
     Ok(0)
 }
@@ -181,10 +247,7 @@ fn cmd_init(force: bool) -> Result<i32> {
 fn cmd_validate(path: &Path, strict: bool, format: OutputFormat) -> Result<i32> {
     let cfg = match config::load_config(path) {
         Ok(cfg) => cfg,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return Ok(e.exit_code());
-        }
+        Err(e) => return Ok(report_config_error(&e)),
     };
 
     let config_dir = path.parent().unwrap_or_else(|| Path::new("."));
@@ -240,7 +303,11 @@ fn run_selected(id: usize, cmd: &config::CommandEntry) -> Result<i32> {
 /// `exc list` and the picker grid — these numbers are unique across all
 /// profiles, not just within one, so a bare id always resolves unambiguously
 /// regardless of which profile it lives in.
-fn cmd_run(cfg: &Config, name: &str) -> Result<i32> {
+///
+/// With the shorthand (`implicit`), a name that isn't a command but is a
+/// near miss of a subcommand (`exc lsit`) is reported as a likely typo
+/// instead of being substring-matched against command names.
+fn cmd_run(cfg: &Config, name: &str, implicit: bool) -> Result<i32> {
     if let Ok(id) = name.parse::<usize>() {
         return match cfg.resolve_global_id(id) {
             Some((_, cmd)) => run_selected(id, cmd),
@@ -253,6 +320,11 @@ fn cmd_run(cfg: &Config, name: &str) -> Result<i32> {
 
     let target = match cfg.find_command(name) {
         Some(t) => t,
+        None if implicit && cli::suggest_subcommand(name).is_some() => {
+            let sub = cli::suggest_subcommand(name).expect("checked above");
+            eprintln!("error: no command named \"{name}\"\nhint: did you mean `exc {sub}`?");
+            return Ok(1);
+        }
         None => {
             let matches: Vec<_> = cfg
                 .all_commands()
@@ -333,9 +405,15 @@ fn cmd_list(cfg: &Config, profile_filter: Option<&str>, plain: bool) -> Result<i
 }
 
 fn cmd_sysinfo(cli: &Cli) -> Result<i32> {
-    let path = cli.config.clone().unwrap_or_else(config::default_config_path);
-    let config_dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-    let cfg = config::load_config(&path).ok().unwrap_or_default();
+    // A missing or unparsable config just means no title/theme override, but
+    // one rejected as unsafe to display is reported rather than ignored.
+    let path = config_path(cli).ok();
+    let config_dir = path.as_deref().and_then(Path::parent).unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let cfg = match path.as_deref().map(config::load_config) {
+        Some(Ok(cfg)) => cfg,
+        Some(Err(e @ ConfigError::Invalid { .. })) => return Ok(report_config_error(&e)),
+        _ => Config::default(),
+    };
 
     let mut info = hostinfo::gather();
     if let Some(title) = &cfg.meta.title {
@@ -359,7 +437,7 @@ fn cmd_picker(cfg: &Config, cli: &Cli) -> Result<i32> {
         eprintln!("error: config defines no profiles\nhint: run `exc init` or edit your config");
         return Ok(1);
     }
-    let path = cli.config.clone().unwrap_or_else(config::default_config_path);
+    let path = config_path(cli)?;
     let config_dir = path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
     let theme = resolve_theme(cli, cfg, &config_dir);
 

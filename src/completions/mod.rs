@@ -2,6 +2,7 @@ use clap::CommandFactory;
 
 use crate::cli::{Cli, CompleteKind};
 use crate::config::Config;
+use crate::sanitize::term_safe;
 
 const ZSH_TEMPLATE: &str = include_str!("exc.zsh");
 
@@ -48,12 +49,15 @@ pub fn candidates(cfg: &Config, kind: CompleteKind) -> Vec<String> {
     }
 }
 
+/// Control characters are escaped first, so a config value can never put
+/// an escape sequence on the terminal through the completion menu.
 /// `_describe` splits on the first unescaped `:`, so colons in the name are
 /// escaped; the description is flattened to a single line since candidates
 /// are newline-separated.
 fn describe_entry(name: &str, desc: &str) -> String {
-    let name = name.replace('\\', "\\\\").replace(':', "\\:");
+    let name = term_safe(name).replace('\\', "\\\\").replace(':', "\\:");
     let desc = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+    let desc = term_safe(&desc);
     if desc.is_empty() { name } else { format!("{name}:{desc}") }
 }
 
@@ -74,7 +78,7 @@ mod tests {
     fn script_lists_every_visible_subcommand() {
         let script = zsh_script();
         assert!(!script.contains("@SUBCOMMANDS@"));
-        for name in ["run", "list", "validate", "sysinfo", "init", "man", "completions", "help"] {
+        for name in ["run", "list", "validate", "sysinfo", "init", "man", "llm", "completions", "help"] {
             assert!(script.contains(&format!("    '{name}:")), "missing subcommand {name}");
         }
         assert!(!script.contains("'__complete"), "hidden subcommand must not be offered");
@@ -109,5 +113,7 @@ mod tests {
     fn describe_entry_escapes_colons_and_flattens_newlines() {
         assert_eq!(describe_entry("a:b", "line one\n  line two"), r"a\:b:line one line two");
         assert_eq!(describe_entry("plain", ""), "plain");
+        // The escape's own backslash is then zsh-escaped like any other.
+        assert_eq!(describe_entry("a\u{1b}b", "x\u{7}"), r"a\\u{1b}b:x\u{7}");
     }
 }

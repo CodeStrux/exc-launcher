@@ -94,7 +94,7 @@ fn cf_string(s: &str) -> Option<CFStringRef> {
 }
 
 /// Look up an `i32` value stored under `key` in `dict`. Returns `None` if
-/// the key is absent or isn't a CFNumber.
+/// the key is absent or its value isn't a CFNumber.
 fn dict_get_i32(dict: CFDictionaryRef, key: &str) -> Option<i32> {
     let cf_key = cf_string(key)?;
     // SAFETY: `dict`/`cf_key` are both valid CF objects for the duration of
@@ -102,7 +102,9 @@ fn dict_get_i32(dict: CFDictionaryRef, key: &str) -> Option<i32> {
     let value = unsafe { CFDictionaryGetValue(dict, cf_key) };
     // SAFETY: `cf_key` was created above and is owned by us.
     unsafe { CFRelease(cf_key) };
-    if value.is_null() {
+    // SAFETY: `value` is a valid CF object when non-null; CFGetTypeID only
+    // reads its type tag.
+    if value.is_null() || unsafe { CFGetTypeID(value) != CFNumberGetTypeID() } {
         return None;
     }
     let mut out: i32 = 0;
@@ -117,11 +119,11 @@ fn dict_get_bool(dict: CFDictionaryRef, key: &str) -> Option<bool> {
     // SAFETY: see `dict_get_i32`.
     let value = unsafe { CFDictionaryGetValue(dict, cf_key) };
     unsafe { CFRelease(cf_key) };
-    if value.is_null() {
+    // SAFETY: see the type check in `dict_get_i32`.
+    if value.is_null() || unsafe { CFGetTypeID(value) != CFBooleanGetTypeID() } {
         return None;
     }
-    // SAFETY: `value` is non-null and, for the "Is Charging" key, always a
-    // CFBoolean per IOKit's documented power-source dictionary schema.
+    // SAFETY: `value` is non-null and was just checked to be a CFBoolean.
     Some(unsafe { CFBooleanGetValue(value) } != 0)
 }
 
@@ -180,12 +182,13 @@ pub fn gpu_name() -> Option<String> {
     static CACHE: OnceLock<Option<String>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            std::process::Command::new("system_profiler")
+            std::process::Command::new("/usr/sbin/system_profiler")
                 .args(["SPDisplaysDataType", "-json"])
                 .output()
                 .ok()
                 .filter(|out| out.status.success())
                 .and_then(|out| parse_gpu_name_from_system_profiler(&String::from_utf8_lossy(&out.stdout)))
+                .map(|name| crate::sanitize::term_safe(&name).into_owned())
         })
         .clone()
 }

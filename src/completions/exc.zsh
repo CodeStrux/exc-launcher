@@ -80,6 +80,11 @@ _exc() {
             '--format=[output format for the report]:format:(text json)' && ret=0
           ;;
         init) _arguments $globals '--force[overwrite an existing config file]' && ret=0 ;;
+        llm)
+          _arguments $globals \
+            '(--instructions)--url[print only the llms.txt URL]' \
+            '(--url)--instructions[print only the instructions for an LLM]' && ret=0
+          ;;
         completions) _arguments $globals '1:shell:(zsh)' && ret=0 ;;
         help) _arguments '1:subcommand:_exc_subcommands' && ret=0 ;;
         # sysinfo, man, and the `exc <name>` shorthand take no further arguments.

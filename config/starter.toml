@@ -55,4 +55,4 @@ label = "Crypto"
   [[profiles.commands]]
   name = "gpg-decrypt"
   description = "Decrypt a GPG file picked interactively via fzf"
-  command = "file=$(fzf --query '.gpg'); [ -z \"$file\" ] && echo 'No file selected' >&2 || gpg --trust-model always --output \"${file%.gpg}\" --decrypt \"$file\""
+  command = "file=$(fzf --query '.gpg'); [ -z \"$file\" ] && echo 'No file selected' >&2 || gpg --output \"${file%.gpg}\" --decrypt \"$file\""
