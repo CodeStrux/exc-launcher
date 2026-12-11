@@ -2,7 +2,7 @@ pub mod background;
 pub mod panel;
 mod platform;
 
-use sysinfo::{Disks, System};
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[derive(Debug, Clone, Default)]
 pub struct SystemInfo {
@@ -42,15 +42,9 @@ pub struct SystemInfo {
 
 #[cfg(target_os = "macos")]
 fn host_model() -> String {
-    if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "hw.model"]).output()
-        && out.status.success()
-    {
-        let model = crate::sanitize::term_safe(String::from_utf8_lossy(&out.stdout).trim()).into_owned();
-        if !model.is_empty() {
-            return model;
-        }
-    }
-    System::host_name().unwrap_or_else(|| "unknown".to_string())
+    platform::hw_model()
+        .map(|model| crate::sanitize::term_safe(&model).into_owned())
+        .unwrap_or_else(|| System::host_name().unwrap_or_else(|| "unknown".to_string()))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -85,9 +79,54 @@ fn shell_and_terminal() -> (Option<String>, Option<String>) {
     (shell, terminal)
 }
 
+/// Total and available bytes on the root filesystem, from one `statfs` call
+/// on `/` (64-bit counts; macOS's `statvfs` is 32-bit and saturates on big
+/// disks).
+#[cfg(target_os = "macos")]
+fn root_disk_space() -> Option<(u64, u64)> {
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is a valid C string and `st` a valid output struct.
+    if unsafe { libc::statfs(c"/".as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let block = u64::from(st.f_bsize);
+    Some((st.f_blocks.saturating_mul(block), st.f_bavail.saturating_mul(block)))
+}
+
+/// Total and available bytes on the root filesystem, from one `statvfs`
+/// call on `/`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn root_disk_space() -> Option<(u64, u64)> {
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the path is a valid C string and `st` a valid output struct.
+    if unsafe { libc::statvfs(c"/".as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let frag = st.f_frsize as u64;
+    Some(((st.f_blocks as u64).saturating_mul(frag), (st.f_bavail as u64).saturating_mul(frag)))
+}
+
+/// No root mount to `statvfs` here, so fall back to `sysinfo`'s disk list
+/// (the system drive, i.e. the first one listed).
+#[cfg(not(unix))]
+fn root_disk_space() -> Option<(u64, u64)> {
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    disks.list().first().map(|d| (d.total_space(), d.available_space()))
+}
+
+/// Runs synchronously before the picker draws its first frame, so every
+/// call here must stay cheap: only RAM and the CPU list are loaded from
+/// `sysinfo` (not every process, network or disk), and the root disk is
+/// read with a single `statfs` instead of statting every mounted volume,
+/// some of which (network shares, cloud-storage mounts) can stall.
 pub fn gather() -> SystemInfo {
-    let mut sys = System::new_all();
-    sys.refresh_all();
+    let mut sys = System::new();
+    sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+    sys.refresh_cpu_list(CpuRefreshKind::nothing());
+    let process_count = platform::process_count().unwrap_or_else(|| {
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        sys.processes().len()
+    });
 
     let hostname = System::host_name().unwrap_or_else(|| "unknown".to_string());
     let user_at_host = format!("{}@{}", current_user(), hostname);
@@ -95,17 +134,8 @@ pub fn gather() -> SystemInfo {
     let mem_total_mb = sys.total_memory() / 1024 / 1024;
     let mem_used_mb = sys.used_memory() / 1024 / 1024;
 
-    let disks = Disks::new_with_refreshed_list();
-    let root_disk = disks
-        .list()
-        .iter()
-        .find(|d| d.mount_point().to_string_lossy() == "/")
-        .or_else(|| disks.list().first());
-
-    let (disk_total_gb, disk_used_gb, disk_pct) = match root_disk {
-        Some(d) => {
-            let total = d.total_space();
-            let available = d.available_space();
+    let (disk_total_gb, disk_used_gb, disk_pct) = match root_disk_space() {
+        Some((total, available)) => {
             let used = total.saturating_sub(available);
             let total_gb = total / 1024 / 1024 / 1024;
             let used_gb = used / 1024 / 1024 / 1024;
@@ -144,7 +174,7 @@ pub fn gather() -> SystemInfo {
         disk_used_gb,
         disk_total_gb,
         disk_pct,
-        process_count: sys.processes().len(),
+        process_count,
         cpu_model,
         cpu_cores,
         load_avg_1m: platform::load_avg(),

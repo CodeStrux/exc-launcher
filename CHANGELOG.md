@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.2
+
+### Fixed
+
+- **The picker opens immediately, even on a cold start.** The info panel
+  collected its data before the first frame, and on macOS that included
+  running `system_profiler` for the GPU name. When its files had dropped
+  out of the page cache (after the Mac sat idle), the first `exc` took 1-2 s
+  to appear. Now:
+  - the GPU name is read from the IORegistry instead of `system_profiler`;
+  - only memory and the CPU list are loaded, instead of every process,
+    network and disk (on macOS the process count comes from
+    `proc_listallpids`);
+  - disk usage comes from a single `statfs`/`statvfs` on `/` instead of
+    checking every mounted volume, which could stall on network or
+    cloud-storage mounts;
+  - `hw.model` is read with `sysctlbyname` instead of running `sysctl`.
+
 ## 0.9.0
 
 ### Changed (user-visible)

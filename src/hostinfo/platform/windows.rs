@@ -204,3 +204,8 @@ fn gpu_name_uncached() -> Option<String> {
     let name = crate::sanitize::term_safe(String::from_utf8_lossy(&out.stdout).trim()).into_owned();
     if name.is_empty() { None } else { Some(name) }
 }
+
+/// `None` makes `hostinfo::gather()` count processes through `sysinfo`.
+pub fn process_count() -> Option<usize> {
+    None
+}

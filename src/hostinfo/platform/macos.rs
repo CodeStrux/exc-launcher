@@ -178,41 +178,160 @@ pub fn battery() -> Option<(u8, bool)> {
 
 // --- GPU name, via IOKit service registry ---
 
+/// How many IOService-plane parents of an `IOAccelerator` to look through
+/// for a `model`. Apple silicon's AGX accelerator carries it directly; on
+/// Intel Macs it sits on the GPU's `IOPCIDevice` one or two levels up. The
+/// bound keeps the walk from reaching the platform expert, whose `model` is
+/// the Mac's model identifier (e.g. `Mac16,8`), not a GPU name.
+const GPU_PARENT_DEPTH: usize = 3;
+
+/// Reads the GPU name from the IORegistry (`model` of the first
+/// `IOAccelerator`), which takes a few milliseconds. It used to come from
+/// `system_profiler SPDisplaysDataType`, which costs 100-200 ms warm and
+/// over a second when its frameworks aren't in the page cache, all of it
+/// before the picker could draw its first frame.
 pub fn gpu_name() -> Option<String> {
     static CACHE: OnceLock<Option<String>> = OnceLock::new();
     CACHE
-        .get_or_init(|| {
-            std::process::Command::new("/usr/sbin/system_profiler")
-                .args(["SPDisplaysDataType", "-json"])
-                .output()
-                .ok()
-                .filter(|out| out.status.success())
-                .and_then(|out| parse_gpu_name_from_system_profiler(&String::from_utf8_lossy(&out.stdout)))
-                .map(|name| crate::sanitize::term_safe(&name).into_owned())
-        })
+        .get_or_init(|| gpu_name_from_ioregistry().map(|name| crate::sanitize::term_safe(&name).into_owned()))
         .clone()
 }
 
-/// `system_profiler`'s JSON output nests the chip name under
-/// `SPDisplaysDataType[0].sppci_model` (or `_name` as a fallback on older
-/// macOS versions). Parsed with a small hand-rolled scan instead of adding a
-/// JSON crate dependency solely for this one field.
-fn parse_gpu_name_from_system_profiler(json: &str) -> Option<String> {
-    for key in ["\"sppci_model\"", "\"_name\""] {
-        if let Some(pos) = json.find(key) {
-            let after_key = &json[pos + key.len()..];
-            let colon = after_key.find(':')?;
-            let rest = after_key[colon + 1..].trim_start();
-            if let Some(rest) = rest.strip_prefix('"') {
-                let end = rest.find('"')?;
-                let name = rest[..end].trim();
-                if !name.is_empty() {
-                    return Some(name.to_string());
-                }
-            }
+fn gpu_name_from_ioregistry() -> Option<String> {
+    // SAFETY: the class name is a valid C string; the returned dictionary is
+    // consumed by IOServiceGetMatchingServices below.
+    let matching = unsafe { IOServiceMatching(c"IOAccelerator".as_ptr()) };
+    if matching.is_null() {
+        return None;
+    }
+    let mut iter: io_iterator_t = 0;
+    // SAFETY: `matching` is a valid dictionary (consumed by this call) and
+    // `iter` a valid output slot.
+    if unsafe { IOServiceGetMatchingServices(K_IO_MAIN_PORT_DEFAULT, matching, &mut iter) } != KERN_SUCCESS {
+        return None;
+    }
+    let key = cf_string("model")?;
+    let mut result = None;
+    loop {
+        // SAFETY: `iter` is the valid iterator obtained above.
+        let service = unsafe { IOIteratorNext(iter) };
+        if service == 0 {
+            break;
+        }
+        result = model_of_entry_or_parents(service, key);
+        // SAFETY: `service` is an owned object from IOIteratorNext.
+        unsafe { IOObjectRelease(service) };
+        if result.is_some() {
+            break;
         }
     }
-    None
+    // SAFETY: `key` and `iter` are owned objects created above.
+    unsafe {
+        CFRelease(key);
+        IOObjectRelease(iter);
+    }
+    result
+}
+
+/// `model` of `entry`, or of its nearest IOService-plane parent within
+/// [`GPU_PARENT_DEPTH`] levels. Does not take ownership of `entry`.
+fn model_of_entry_or_parents(entry: io_registry_entry_t, key: CFStringRef) -> Option<String> {
+    let mut current = entry;
+    let mut owned = false; // `entry` belongs to the caller; parents are ours
+    let mut result = None;
+    for depth in 0..=GPU_PARENT_DEPTH {
+        // SAFETY: `current` is a valid registry entry and `key` a valid
+        // CFString; the returned property, if any, is owned by us.
+        let value = unsafe { IORegistryEntryCreateCFProperty(current, key, kCFAllocatorDefault, 0) };
+        if !value.is_null() {
+            result = cf_to_string(value);
+            // SAFETY: `value` is the owned property copied above.
+            unsafe { CFRelease(value) };
+        }
+        if result.is_some() || depth == GPU_PARENT_DEPTH {
+            break;
+        }
+        let mut parent: io_registry_entry_t = 0;
+        // SAFETY: `current` is valid, the plane name a valid C string and
+        // `parent` a valid output slot.
+        let rc = unsafe { IORegistryEntryGetParentEntry(current, K_IO_SERVICE_PLANE.as_ptr(), &mut parent) };
+        if owned {
+            // SAFETY: `current` is a parent we obtained (and own) earlier.
+            unsafe { IOObjectRelease(current) };
+        }
+        if rc != KERN_SUCCESS {
+            return result;
+        }
+        current = parent;
+        owned = true;
+    }
+    if owned {
+        // SAFETY: as above.
+        unsafe { IOObjectRelease(current) };
+    }
+    result
+}
+
+/// A `model` property is a CFString on Apple silicon and NUL-terminated
+/// CFData on Intel GPUs.
+fn cf_to_string(value: CFTypeRef) -> Option<String> {
+    // SAFETY: `value` is a valid, non-null CF object; the type checks gate
+    // which accessors are used on it.
+    let type_id = unsafe { CFGetTypeID(value) };
+    let text = if type_id == unsafe { CFStringGetTypeID() } {
+        let mut buf = [0 as std::os::raw::c_char; 256];
+        // SAFETY: `buf` is a writable buffer of the size passed.
+        let ok = unsafe { CFStringGetCString(value, buf.as_mut_ptr(), buf.len() as CFIndex, K_CF_STRING_ENCODING_UTF8) };
+        if ok == 0 {
+            return None;
+        }
+        // SAFETY: on success CFStringGetCString NUL-terminates `buf`.
+        unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+    } else if type_id == unsafe { CFDataGetTypeID() } {
+        // SAFETY: `value` is a CFData; the pointer is valid for `len` bytes
+        // while `value` is alive, which outlasts this borrow.
+        let bytes = unsafe {
+            let len = CFDataGetLength(value).max(0) as usize;
+            let ptr = CFDataGetBytePtr(value);
+            if ptr.is_null() { &[][..] } else { std::slice::from_raw_parts(ptr, len) }
+        };
+        let bytes = bytes.split(|&b| b == 0).next().unwrap_or_default();
+        String::from_utf8_lossy(bytes).into_owned()
+    } else {
+        return None;
+    };
+    let text = text.trim();
+    if text.is_empty() { None } else { Some(text.to_string()) }
+}
+
+// --- Cheap sysctl/libproc lookups ---
+
+/// Number of processes, via `proc_listallpids` with no buffer (which just
+/// returns the count). Avoids having `sysinfo` load details for every
+/// process on the machine only to count them.
+pub fn process_count() -> Option<usize> {
+    // SAFETY: a null buffer of size 0 is the documented way to ask for the
+    // count only.
+    let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    usize::try_from(n).ok().filter(|&n| n > 0)
+}
+
+/// `hw.model` (e.g. `Mac16,8`) via `sysctlbyname`, without spawning
+/// `/usr/sbin/sysctl`.
+pub fn hw_model() -> Option<String> {
+    let mut buf = [0u8; 256];
+    let mut size = buf.len();
+    // SAFETY: `buf`/`size` describe a valid output buffer; no new value is
+    // set (newp/newlen are null/0).
+    let rc = unsafe {
+        libc::sysctlbyname(c"hw.model".as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut size, std::ptr::null_mut(), 0)
+    };
+    if rc != 0 {
+        return None;
+    }
+    let bytes = buf[..size.min(buf.len())].split(|&b| b == 0).next().unwrap_or_default();
+    let model = String::from_utf8_lossy(bytes).trim().to_string();
+    if model.is_empty() { None } else { Some(model) }
 }
 
 #[cfg(test)]
@@ -220,13 +339,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_gpu_model_from_system_profiler_json() {
-        let json = r#"{"SPDisplaysDataType":[{"sppci_model":"Apple M4 Pro","_name":"Apple M4 Pro"}]}"#;
-        assert_eq!(parse_gpu_name_from_system_profiler(json).as_deref(), Some("Apple M4 Pro"));
+    fn gpu_lookup_never_returns_an_empty_name() {
+        assert!(gpu_name().is_none_or(|n| !n.trim().is_empty()));
     }
 
     #[test]
-    fn missing_fields_yield_none() {
-        assert_eq!(parse_gpu_name_from_system_profiler("{}"), None);
+    fn process_count_is_positive_when_available() {
+        assert!(process_count().is_none_or(|n| n > 0));
+    }
+
+    #[test]
+    fn hw_model_has_no_trailing_nul() {
+        assert!(hw_model().is_none_or(|m| !m.contains('\0') && !m.is_empty()));
     }
 }

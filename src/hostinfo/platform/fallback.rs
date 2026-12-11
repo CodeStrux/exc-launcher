@@ -24,3 +24,8 @@ pub fn local_time_string() -> Option<String> {
 pub fn gpu_name() -> Option<String> {
     None
 }
+
+/// `None` makes `hostinfo::gather()` count processes through `sysinfo`.
+pub fn process_count() -> Option<usize> {
+    None
+}

@@ -144,6 +144,11 @@ pub fn gpu_name() -> Option<String> {
     CACHE.get_or_init(|| gpu_name_from_sysfs().or_else(gpu_name_from_lspci)).clone()
 }
 
+/// `None` makes `hostinfo::gather()` count processes through `sysinfo`.
+pub fn process_count() -> Option<usize> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
